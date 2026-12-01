@@ -1,191 +1,265 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
 
-import pandas as pd
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Lock
+import math
+
 import joblib
-import os
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-# =========================
-# DEBUG FILES
-# =========================
 
-print("Current Files:")
-print(os.listdir())
+# ==========================================
+# FILE PATHS
+# ==========================================
 
-# =========================
-# FASTAPI APP
-# =========================
+BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI()
+MODEL_PATH = BASE_DIR / "aqi_rf_model.pkl"
+SCALER_PATH = BASE_DIR / "scaler.pkl"
 
-# =========================
-# LOAD MODEL + SCALER
-# =========================
+FEATURE_COLUMNS = [
+    "pm",
+    "MQ135",
+    "co",
+    "temperature",
+    "humidity"
+]
+
+
+# ==========================================
+# FASTAPI APPLICATION
+# ==========================================
+
+app = FastAPI(
+    title="Ecopredict AQI API",
+    description="Live Air Quality Monitoring and Random Forest Prediction",
+    version="2.0"
+)
+
+
+# ==========================================
+# LOAD MODEL AND SCALER
+# ==========================================
 
 model = None
 scaler = None
 
-try:
+model_error = None
+scaler_error = None
 
+print("Current directory:", BASE_DIR)
+print("Available files:", list(BASE_DIR.iterdir()))
+
+try:
     print("Loading Random Forest model...")
 
-    model = joblib.load("aqi_rf_model.pkl")
+    model = joblib.load(MODEL_PATH)
 
-    print("Random Forest Model loaded successfully")
+    print("Random Forest model loaded successfully!")
 
 except Exception as e:
+    model_error = str(e)
+    print("MODEL ERROR:", model_error)
 
-    print("MODEL ERROR:", e)
 
 try:
-
     print("Loading scaler...")
 
-    scaler = joblib.load("scaler.pkl")
+    scaler = joblib.load(SCALER_PATH)
 
-    print("Scaler loaded successfully")
+    print("Scaler loaded successfully!")
 
 except Exception as e:
+    scaler_error = str(e)
+    print("SCALER ERROR:", scaler_error)
 
-    print("SCALER ERROR:", e)
 
-# =========================
-# LATEST DATA STORAGE
-# =========================
-
-latest_data = {}
-
-# =========================
-# INPUT MODEL
-# =========================
+# ==========================================
+# SENSOR INPUT VALIDATION
+# ==========================================
 
 class SensorData(BaseModel):
 
-    temperature: float
-    humidity: float
-    dust: float
-    mq135: float
-    mq2: float
+    temperature: float = Field(allow_inf_nan=False)
 
-# =========================
+    humidity: float = Field(
+        ge=0,
+        le=100,
+        allow_inf_nan=False
+    )
+
+    dust: float = Field(
+        ge=0,
+        allow_inf_nan=False
+    )
+
+    mq135: float = Field(allow_inf_nan=False)
+
+    mq2: float = Field(allow_inf_nan=False)
+
+
+# ==========================================
+# LATEST DATA STORAGE
+# ==========================================
+
+latest_data = {}
+
+data_lock = Lock()
+
+
+# ==========================================
+# AQI CATEGORY
+# ==========================================
+
+def get_aqi_category(aqi):
+
+    if aqi <= 50:
+        return "Good"
+
+    elif aqi <= 100:
+        return "Satisfactory"
+
+    elif aqi <= 200:
+        return "Moderate"
+
+    elif aqi <= 300:
+        return "Poor"
+
+    elif aqi <= 400:
+        return "Very Poor"
+
+    else:
+        return "Severe"
+
+
+# ==========================================
 # HOME ROUTE
-# =========================
+# ==========================================
 
 @app.get("/")
 def home():
 
     return {
-
-        "message": "AQI Random Forest Prediction API Running"
+        "status": "success",
+        "message": "Ecopredict AQI API is running",
+        "health": "/health",
+        "latest": "/latest",
+        "prediction": "/predict",
+        "docs": "/docs"
     }
 
-# =========================
-# LATEST DATA ROUTE
-# =========================
+
+# ==========================================
+# HEALTH CHECK ROUTE
+# ==========================================
+
+@app.get("/health")
+def health():
+
+    ready = model is not None and scaler is not None
+
+    return {
+        "status": "healthy" if ready else "degraded",
+
+        "model_loaded": model is not None,
+
+        "scaler_loaded": scaler is not None,
+
+        "model_error": model_error,
+
+        "scaler_error": scaler_error
+    }
+
+
+# ==========================================
+# LATEST SENSOR DATA ROUTE
+# ==========================================
 
 @app.get("/latest")
-def latest():
+def get_latest():
 
-    return latest_data
+    with data_lock:
 
-# =========================
-# PREDICT ROUTE
-# =========================
+        if not latest_data:
+
+            return {
+                "status": "waiting",
+                "message": "No sensor prediction received yet"
+            }
+
+        return latest_data.copy()
+
+
+# ==========================================
+# AQI PREDICTION ROUTE
+# ==========================================
 
 @app.post("/predict")
 def predict(data: SensorData):
 
-    global latest_data
+    if model is None or scaler is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Model or scaler failed to load",
+                "model_error": model_error,
+                "scaler_error": scaler_error
+            }
+        )
 
     try:
 
-        # =========================
-        # CHECK MODEL
-        # =========================
+        # Prepare sensor features in training order
 
-        if model is None or scaler is None:
+        features = pd.DataFrame(
+            [[
+                data.dust,
+                data.mq135,
+                data.mq2,
+                data.temperature,
+                data.humidity
+            ]],
+            columns=FEATURE_COLUMNS
+        )
 
-            return {
-
-                "status": "error",
-
-                "message": "Model or scaler failed to load"
-            }
-
-        # =========================
-        # CREATE FEATURE DATAFRAME
-        # =========================
-
-        features = pd.DataFrame([{
-
-            "pm": data.dust,
-
-            "MQ135": data.mq135,
-
-            "co": data.mq2,
-
-            "temperature": data.temperature,
-
-            "humidity": data.humidity
-        }])
-
-        # =========================
-        # SCALE FEATURES
-        # =========================
+        # Scale sensor readings
 
         scaled_features = scaler.transform(features)
 
-        # =========================
-        # PREDICT AQI
-        # =========================
+        # Random Forest prediction
 
-        predicted_aqi = model.predict(
-            scaled_features
-        )[0]
+        predicted_aqi = float(
+            model.predict(scaled_features)[0]
+        )
 
-        # =========================
-        # FUTURE AQI ESTIMATION
-        # =========================
+        if not math.isfinite(predicted_aqi):
 
-        future_aqi = predicted_aqi * 1.05
+            raise ValueError(
+                "Model returned an invalid AQI prediction"
+            )
 
-        current_aqi = predicted_aqi
+        current_aqi = max(0.0, predicted_aqi)
 
-        # =========================
-        # AQI CATEGORY
-        # =========================
+        # Illustrative estimate, not a trained forecast
 
-        if current_aqi <= 50:
+        future_aqi = current_aqi * 1.05
 
-            category = "Good"
+        # AQI category
 
-        elif current_aqi <= 100:
+        category = get_aqi_category(current_aqi)
 
-            category = "Satisfactory"
+        # Prepare response
 
-        elif current_aqi <= 200:
-
-            category = "Moderate"
-
-        elif current_aqi <= 300:
-
-            category = "Poor"
-
-        elif current_aqi <= 400:
-
-            category = "Very Poor"
-
-        else:
-
-            category = "Severe"
-
-        # =========================
-        # STORE LATEST DATA
-        # =========================
-
-        latest_data = {
+        reading = {
 
             "status": "success",
+
+            "timestamp": datetime.now(
+                timezone.utc
+            ).isoformat(),
 
             "temperature": data.temperature,
 
@@ -201,20 +275,26 @@ def predict(data: SensorData):
 
             "future_aqi": round(future_aqi, 2),
 
-            "category": category
+            "category": category,
+
+            "forecast_type": "illustrative_plus_5_percent"
         }
 
-        # =========================
-        # RETURN RESPONSE
-        # =========================
+        # Store latest prediction
 
-        return latest_data
+        with data_lock:
+
+            latest_data.clear()
+
+            latest_data.update(reading)
+
+        return reading
 
     except Exception as e:
 
-        return {
+        print("PREDICTION ERROR:", str(e))
 
-            "status": "error",
-
-            "message": str(e)
-        }
+        raise HTTPException(
+            status_code=500,
+            detail=f"Prediction failed: {str(e)}"
+        )
